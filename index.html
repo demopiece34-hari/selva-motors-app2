@@ -1,0 +1,64 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body style="margin:0;padding:0;overflow:hidden">
+<script>
+(function () {
+  function parentOrigin() {
+    try {
+      return document.referrer ? new URL(document.referrer).origin : window.location.origin;
+    } catch (_) {
+      return window.location.origin;
+    }
+  }
+
+  const expectedParentOrigin = parentOrigin();
+
+  function post(type, extra) {
+    const payload = Object.assign({isStreamlitMessage: true, type: type}, extra || {});
+    window.parent.postMessage(payload, expectedParentOrigin);
+  }
+
+  function setValue(value) {
+    post("streamlit:setComponentValue", {value: value});
+  }
+
+  window.addEventListener("message", function (event) {
+    if (!event || event.source !== window.parent || event.origin !== expectedParentOrigin) return;
+    if (!event.data || event.data.type !== "streamlit:render") return;
+    const args = event.data.args || {};
+    const command = args.command;
+    const storageKey = String(args.storage_key || "");
+    if (!storageKey) {
+      setValue({ok: false, error: "storage_key_missing"});
+      return;
+    }
+
+    try {
+      if (command === "read") {
+        const token = window.localStorage.getItem(storageKey) || "";
+        setValue({ok: true, token: token});
+      } else if (command === "store") {
+        const token = String(args.token || "");
+        if (token.length < 32) {
+          setValue({ok: false, error: "invalid_token"});
+          return;
+        }
+        window.localStorage.setItem(storageKey, token);
+        const stored = window.localStorage.getItem(storageKey) === token;
+        setValue({ok: stored, stored: stored});
+      } else {
+        setValue({ok: false, error: "unknown_command"});
+      }
+    } catch (error) {
+      // Never stringify or log the token or browser exception details.
+      setValue({ok: false, error: "browser_storage_unavailable"});
+    }
+  });
+
+  post("streamlit:componentReady", {apiVersion: 1});
+  post("streamlit:setFrameHeight", {height: 0});
+})();
+</script>
+</body>
+</html>
