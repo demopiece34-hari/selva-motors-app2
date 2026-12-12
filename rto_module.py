@@ -1,0 +1,829 @@
+"""SELVA MOTORS Smart RTO management, session-snapshot reports and PDF output.
+
+RTO customer data lives only in the dedicated Google Sheets worksheet. Derived
+stages, pending tasks, ages, priorities and duplicate groups are calculated in
+memory and never stored as extra sheet columns.
+"""
+from __future__ import annotations
+
+from datetime import date, datetime
+from io import BytesIO
+from typing import Any, Callable, Mapping
+from zoneinfo import ZoneInfo
+import re
+
+import pandas as pd
+
+try:
+    import streamlit as st
+except Exception:  # allow pure rule tests without Streamlit installed
+    st = None
+
+RTO_COLUMNS = [
+    "Bike Sales Number", "Customer Name", "Phone Number", "Chassis Number",
+    "VAHAN Application Number", "Registration Number", "HSRP Upload",
+    "Application Status", "RC Download", "RTO Record Date",
+]
+HSRP_OPTIONS = ["Pending", "OK"]
+APPLICATION_OPTIONS = ["Submitted", "Data Already Submitted", "No Vehicle Data"]
+RC_OPTIONS = ["Pending", "OK"]
+SEARCH_COLUMNS = [
+    "Bike Sales Number", "Customer Name", "Phone Number", "Chassis Number",
+    "VAHAN Application Number", "Registration Number",
+]
+DUPLICATE_COLUMNS = [
+    "Bike Sales Number", "Chassis Number", "VAHAN Application Number", "Registration Number",
+]
+REPORT_CATEGORIES = [
+    "All RTO Records", "All Pending Records", "Initial Details Pending",
+    "VAHAN Application Number Pending", "Registration Number Pending",
+    "HSRP Pending", "Application Status Pending", "No Vehicle Data",
+    "RC Download Pending", "RTO Completed", "Follow-up Aging Report", "Duplicate Records",
+]
+AGING_GROUPS = ["0–3 Days", "4–7 Days", "8–14 Days", "15+ Days", "Date Unavailable"]
+APP_TZ = ZoneInfo("Asia/Kolkata")
+
+
+def _clean(value: Any) -> str:
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except Exception:
+        pass
+    return str(value).strip()
+
+
+def _norm(value: Any) -> str:
+    return re.sub(r"\s+", " ", _clean(value)).casefold()
+
+
+def ist_now() -> datetime:
+    return datetime.now(APP_TZ)
+
+
+def parse_record_date(value: Any) -> date | None:
+    """Accept only a real ISO date from the RTO Record Date column."""
+    raw = _clean(value)
+    if not raw:
+        return None
+    try:
+        parsed = date.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return None
+    if parsed.isoformat() != raw or parsed > ist_now().date():
+        return None
+    return parsed
+
+
+def record_age_days(record: Mapping[str, Any], today: date | None = None) -> int | None:
+    created = parse_record_date(record.get("RTO Record Date"))
+    if created is None:
+        return None
+    current = today or ist_now().date()
+    age = (current - created).days
+    return age if age >= 0 else None
+
+
+def followup_priority(record: Mapping[str, Any], today: date | None = None) -> str:
+    if is_completed(record):
+        return "Completed"
+    age = record_age_days(record, today=today)
+    if age is None:
+        return "Date Unavailable"
+    if age <= 3:
+        return "Normal"
+    if age <= 7:
+        return "Medium"
+    if age <= 14:
+        return "High"
+    return "Critical"
+
+
+def pending_fields(record: Mapping[str, Any]) -> list[str]:
+    pending: list[str] = []
+    for column in ("Customer Name", "Phone Number", "Chassis Number"):
+        if not _clean(record.get(column)):
+            pending.append(column)
+    if not _clean(record.get("VAHAN Application Number")):
+        pending.append("VAHAN Application Number")
+    if not _clean(record.get("Registration Number")):
+        pending.append("Registration Number")
+    if _norm(record.get("HSRP Upload")) != "ok":
+        pending.append("HSRP Upload")
+    application = _clean(record.get("Application Status"))
+    if not application:
+        pending.append("Application Status")
+    elif application == "No Vehicle Data":
+        pending.append("No Vehicle Data Follow-up")
+    elif application not in {"Submitted", "Data Already Submitted"}:
+        pending.append("Application Status")
+    if _norm(record.get("RC Download")) != "ok":
+        pending.append("RC Download")
+    return pending
+
+
+def is_completed(record: Mapping[str, Any]) -> bool:
+    return not pending_fields(record) and _clean(record.get("Application Status")) in {
+        "Submitted", "Data Already Submitted"
+    }
+
+
+def next_pending_step(record: Mapping[str, Any]) -> str:
+    # Bike Sales Number identifies the record. The other initial details are
+    # checked first in the requested workflow order.
+    for field in ("Customer Name", "Phone Number", "Chassis Number"):
+        if not _clean(record.get(field)):
+            return "Initial Details Pending"
+    if not _clean(record.get("VAHAN Application Number")):
+        return "VAHAN Application Number Pending"
+    if not _clean(record.get("Registration Number")):
+        return "Registration Number Pending"
+    if _norm(record.get("HSRP Upload")) != "ok":
+        return "HSRP Pending"
+    application = _clean(record.get("Application Status"))
+    if not application:
+        return "Application Status Pending"
+    if application == "No Vehicle Data":
+        return "No Vehicle Data Follow-up"
+    if application not in {"Submitted", "Data Already Submitted"}:
+        return "Application Status Pending"
+    if _norm(record.get("RC Download")) != "ok":
+        return "RC Download Pending"
+    return "RTO Completed"
+
+
+def current_stage(record: Mapping[str, Any]) -> str:
+    next_step = next_pending_step(record)
+    return "RTO Completed" if next_step == "RTO Completed" else next_step
+
+
+def aging_group(record: Mapping[str, Any], today: date | None = None) -> str:
+    age = record_age_days(record, today=today)
+    if age is None:
+        return "Date Unavailable"
+    if age <= 3:
+        return "0–3 Days"
+    if age <= 7:
+        return "4–7 Days"
+    if age <= 14:
+        return "8–14 Days"
+    return "15+ Days"
+
+
+def pending_counts(records: list[Mapping[str, Any]]) -> dict[str, int]:
+    """Field-level pending customer counts; categories intentionally overlap."""
+    return {
+        "Initial Details Pending": sum(any(not _clean(row.get(f)) for f in ("Customer Name", "Phone Number", "Chassis Number")) for row in records if not is_completed(row)),
+        "VAHAN Application Number Pending": sum(not _clean(row.get("VAHAN Application Number")) for row in records if not is_completed(row)),
+        "Registration Number Pending": sum(not _clean(row.get("Registration Number")) for row in records if not is_completed(row)),
+        "HSRP Pending": sum(_norm(row.get("HSRP Upload")) != "ok" for row in records if not is_completed(row)),
+        "Application Status Pending": sum(not _clean(row.get("Application Status")) or _clean(row.get("Application Status")) not in {"Submitted", "Data Already Submitted", "No Vehicle Data"} for row in records if not is_completed(row)),
+        "No Vehicle Data Follow-up": sum(_clean(row.get("Application Status")) == "No Vehicle Data" for row in records),
+        "RC Download Pending": sum(_norm(row.get("RC Download")) != "ok" for row in records if not is_completed(row)),
+    }
+
+
+def duplicate_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return normalized duplicate groups, preserving all source record values."""
+    groups: list[dict[str, Any]] = []
+    for field in DUPLICATE_COLUMNS:
+        indexed: dict[str, list[dict[str, Any]]] = {}
+        for record in records:
+            value = _norm(record.get(field))
+            if value:
+                indexed.setdefault(value, []).append(record)
+        for normalized, matches in indexed.items():
+            if len(matches) > 1:
+                groups.append({
+                    "Field": field,
+                    "Matched Value": _clean(matches[0].get(field)),
+                    "Bike Sales Numbers": [ _clean(x.get("Bike Sales Number")) for x in matches ],
+                    "Records": matches,
+                })
+    return groups
+
+
+def records_with_duplicate_fields(records: list[dict[str, Any]]) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    for group in duplicate_records(records):
+        for record in group["Records"]:
+            record_id = _clean(record.get("Bike Sales Number"))
+            result.setdefault(record_id, []).append(group["Field"])
+    return result
+
+
+def pending_task_total(records: list[Mapping[str, Any]]) -> int:
+    return sum(len(pending_fields(row)) for row in records if not is_completed(row))
+
+
+def _records_from_frame(frame: pd.DataFrame) -> list[dict[str, Any]]:
+    if frame is None or frame.empty:
+        return []
+    out: list[dict[str, Any]] = []
+    for frame_index, row in frame.iterrows():
+        item = {column: _clean(row.get(column, "")) for column in RTO_COLUMNS}
+        if item["Bike Sales Number"]:
+            try:
+                item["_row_number"] = int(frame_index) + 2
+            except Exception:
+                item["_row_number"] = None
+            out.append(item)
+    return out
+
+
+def _find_matches(records: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    needle = _norm(query)
+    if not needle:
+        return []
+    exact: list[dict[str, Any]] = []
+    partial: list[dict[str, Any]] = []
+    for record in records:
+        values = [_norm(record.get(column)) for column in SEARCH_COLUMNS]
+        if any(value == needle for value in values if value):
+            exact.append(record)
+        elif any(needle in value for value in values if value):
+            partial.append(record)
+    return exact + partial
+
+
+def enrich_record(record: Mapping[str, Any], today: date | None = None) -> dict[str, Any]:
+    result = {column: _clean(record.get(column)) for column in RTO_COLUMNS}
+    pending = pending_fields(result)
+    age = record_age_days(result, today=today)
+    result.update({
+        "Current RTO Stage": current_stage(result),
+        "Next Pending Step": next_pending_step(result),
+        "Pending Fields": ", ".join(pending) if pending else "—",
+        "Completed Fields": ", ".join(
+            field for field in ("Customer Name", "Phone Number", "Chassis Number", "VAHAN Application Number", "Registration Number", "HSRP Upload", "Application Status", "RC Download")
+            if (bool(_clean(result.get(field))) and (field not in {"HSRP Upload", "RC Download"} or _norm(result.get(field)) == "ok") and (field != "Application Status" or _clean(result.get(field)) in {"Submitted", "Data Already Submitted"}))
+        ) or "—",
+        "Record Age in Days": age if age is not None else "Date Unavailable",
+        "Follow-up Priority": followup_priority(result, today=today),
+        "Aging Group": aging_group(result, today=today),
+    })
+    return result
+
+
+def _record_label(record: Mapping[str, Any]) -> str:
+    return " · ".join(part for part in [
+        _clean(record.get("Bike Sales Number")), _clean(record.get("Customer Name")),
+        _clean(record.get("Phone Number")),
+    ] if part)
+
+
+def _can_correct_registration() -> bool:
+    if st is None:
+        return False
+    role = str(st.session_state.get("role", ""))
+    access = st.session_state.get("_employee_access", {}) or {}
+    permissions = set(access.get("permissions", []))
+    return role in {"Admin", "Manager", "Super Admin"} or "rto_registration_correction" in permissions
+
+
+def _can_correct_date() -> bool:
+    if st is None:
+        return False
+    role = str(st.session_state.get("role", ""))
+    access = st.session_state.get("_employee_access", {}) or {}
+    permissions = set(access.get("permissions", []))
+    return role in {"Admin", "Manager", "Super Admin"} or "rto_record_date_correction" in permissions
+
+
+def _get_snapshot(read_records: Callable[..., pd.DataFrame], *, force: bool = False) -> tuple[pd.DataFrame, dict[str, Any]]:
+    snapshot = st.session_state.get("_rto_snapshot") or {}
+    if not force and snapshot.get("valid") and isinstance(snapshot.get("frame"), pd.DataFrame):
+        return snapshot["frame"].copy(), snapshot
+    frame = read_records(force_refresh=True)
+    snapshot = st.session_state.get("_rto_snapshot") or {
+        "frame": frame.copy(), "fetched_at": ist_now().strftime("%d-%m-%Y %I:%M:%S %p IST"),
+        "status": "Fresh", "valid": True,
+    }
+    return frame.copy(), snapshot
+
+
+def _snapshot_caption(snapshot: Mapping[str, Any]) -> None:
+    st.caption(
+        f"Snapshot: {snapshot.get('status', 'Needs Refresh')}  ·  "
+        f"Last refreshed: {snapshot.get('fetched_at', 'Not loaded')}"
+    )
+
+
+def _select_report_records(records: list[dict[str, Any]], category: str, today: date | None = None) -> list[dict[str, Any]]:
+    pending = [row for row in records if not is_completed(row)]
+    if category == "All RTO Records":
+        selected = records
+    elif category in {"All Pending Records", "Follow-up Aging Report"}:
+        selected = pending
+    elif category == "Initial Details Pending":
+        selected = [r for r in pending if any(not _clean(r.get(f)) for f in ("Customer Name", "Phone Number", "Chassis Number"))]
+    elif category == "VAHAN Application Number Pending":
+        selected = [r for r in pending if not _clean(r.get("VAHAN Application Number"))]
+    elif category == "Registration Number Pending":
+        selected = [r for r in pending if not _clean(r.get("Registration Number"))]
+    elif category == "HSRP Pending":
+        selected = [r for r in pending if _norm(r.get("HSRP Upload")) != "ok"]
+    elif category == "Application Status Pending":
+        selected = [r for r in pending if not _clean(r.get("Application Status")) or _clean(r.get("Application Status")) not in {"Submitted", "Data Already Submitted", "No Vehicle Data"}]
+    elif category == "No Vehicle Data":
+        selected = [r for r in pending if _clean(r.get("Application Status")) == "No Vehicle Data"]
+    elif category == "RC Download Pending":
+        selected = [r for r in pending if _norm(r.get("RC Download")) != "ok"]
+    elif category == "RTO Completed":
+        selected = [r for r in records if is_completed(r)]
+    elif category == "Duplicate Records":
+        ids = { _clean(record.get("Bike Sales Number")) for group in duplicate_records(records) for record in group["Records"] }
+        selected = [r for r in records if _clean(r.get("Bike Sales Number")) in ids]
+    else:
+        selected = records
+    return [enrich_record(row, today=today) for row in selected]
+
+
+def _summary_metrics(records: list[dict[str, Any]], today: date | None = None) -> dict[str, int]:
+    pending = [r for r in records if not is_completed(r)]
+    completed = [r for r in records if is_completed(r)]
+    counts = pending_counts(records)
+    priorities = [followup_priority(r, today=today) for r in pending]
+    aging = [aging_group(r, today=today) for r in pending]
+    return {
+        "Total RTO Records": len(records),
+        "Completed RTO Records": len(completed),
+        "Total Pending Customers": len(pending),
+        "Total Pending Tasks": pending_task_total(records),
+        **counts,
+        "Normal Priority Customers": priorities.count("Normal"),
+        "Medium Priority Customers": priorities.count("Medium"),
+        "High Priority Customers": priorities.count("High"),
+        "Critical Priority Customers": priorities.count("Critical"),
+        "Date Unavailable Records": sum(aging_group(r, today=today) == "Date Unavailable" for r in records),
+        **{f"Aging {group}": aging.count(group) for group in AGING_GROUPS},
+    }
+
+
+def build_rto_pdf(records: list[dict[str, Any]], category: str, all_records: list[dict[str, Any]], *, generated_at: datetime | None = None) -> bytes:
+    """Build a multi-page landscape PDF from a caller-supplied session snapshot."""
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_LEFT, TA_CENTER
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, LongTable, KeepTogether
+
+    generated_at = generated_at or ist_now()
+    today = generated_at.date()
+    buffer = BytesIO()
+    page_size = landscape(A4)
+    doc = SimpleDocTemplate(buffer, pagesize=page_size, rightMargin=8*mm, leftMargin=8*mm, topMargin=23*mm, bottomMargin=16*mm, title=f"SELVA MOTORS RTO - {category}", author="SELVA MOTORS")
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="RtoCell", parent=styles["BodyText"], fontName="Helvetica", fontSize=5.4, leading=6.2, spaceAfter=0, spaceBefore=0, wordWrap="CJK"))
+    styles.add(ParagraphStyle(name="RtoHeader", parent=styles["BodyText"], fontName="Helvetica-Bold", fontSize=5.5, leading=6, textColor=colors.white, alignment=TA_CENTER))
+    styles.add(ParagraphStyle(name="RtoSmall", parent=styles["BodyText"], fontSize=7.5, leading=9))
+    story = [Paragraph("<b>SELVA MOTORS</b>", styles["Title"]),
+             Paragraph(f"RTO Report · {category}", styles["Heading2"]),
+             Paragraph(f"Report Generated: {generated_at.strftime('%d-%m-%Y %I:%M:%S %p')} IST", styles["RtoSmall"]),
+             Spacer(1, 5)]
+    metrics = _summary_metrics(all_records, today=today)
+    summary_items = [
+        ("Total RTO Records", "Total RTO Records"), ("Completed Customers", "Completed RTO Records"),
+        ("Pending Customers", "Total Pending Customers"), ("Pending Tasks", "Total Pending Tasks"),
+        ("Normal", "Normal Priority Customers"), ("Medium", "Medium Priority Customers"),
+        ("High", "High Priority Customers"), ("Critical", "Critical Priority Customers"),
+        ("Date Unavailable", "Date Unavailable Records"),
+        ("No Vehicle Data Follow-up", "No Vehicle Data Follow-up"),
+    ]
+    summary_rows = [[Paragraph(f"<b>{label}</b>", styles["RtoSmall"]), Paragraph(str(metrics[key]), styles["RtoSmall"])] for label, key in summary_items]
+    aging_text = " · ".join(f"{group}: {metrics['Aging ' + group]}" for group in AGING_GROUPS)
+    summary_rows.append([Paragraph("<b>Aging Summary</b>", styles["RtoSmall"]), Paragraph(aging_text, styles["RtoSmall"])])
+    summary_table = Table(summary_rows, colWidths=[45*mm, 195*mm])
+    summary_table.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (0,-1), colors.HexColor("#f2f3f5")),
+        ("GRID", (0,0), (-1,-1), 0.35, colors.HexColor("#c8cbd0")),
+        ("VALIGN", (0,0), (-1,-1), "TOP"),
+        ("LEFTPADDING", (0,0), (-1,-1), 4), ("RIGHTPADDING", (0,0), (-1,-1), 4),
+        ("TOPPADDING", (0,0), (-1,-1), 3), ("BOTTOMPADDING", (0,0), (-1,-1), 3),
+    ]))
+    story += [summary_table, Spacer(1, 8)]
+
+    columns = [
+        "Bike Sales Number", "Customer Name", "Phone Number", "Chassis Number",
+        "VAHAN Application Number", "Registration Number", "HSRP Upload",
+        "Application Status", "RC Download", "RTO Record Date", "Record Age in Days",
+        "Pending Fields", "Next Pending Step", "Follow-up Priority",
+    ]
+    widths = [46, 57, 47, 57, 64, 57, 36, 61, 36, 54, 34, 105, 83, 52]
+    header = [Paragraph(col, styles["RtoHeader"]) for col in columns]
+
+    def make_report_table(rows_for_table: list[dict[str, Any]]) -> LongTable:
+        data = [header]
+        for record in rows_for_table:
+            enriched = record if "Next Pending Step" in record else enrich_record(record, today=today)
+            values = [
+                enriched.get("Bike Sales Number", ""), enriched.get("Customer Name", ""),
+                enriched.get("Phone Number", ""), enriched.get("Chassis Number", ""),
+                enriched.get("VAHAN Application Number", ""), enriched.get("Registration Number", ""),
+                enriched.get("HSRP Upload", ""), enriched.get("Application Status", ""),
+                enriched.get("RC Download", ""), enriched.get("RTO Record Date", "") or "Date Unavailable",
+                enriched.get("Record Age in Days", "Date Unavailable"), enriched.get("Pending Fields", "—"),
+                enriched.get("Next Pending Step", ""), enriched.get("Follow-up Priority", ""),
+            ]
+            data.append([Paragraph(_clean(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"), styles["RtoCell"]) for value in values])
+        if len(data) == 1:
+            data.append([Paragraph("No matching RTO records", styles["RtoCell"])] + [Paragraph("", styles["RtoCell"]) for _ in range(len(columns)-1)])
+        result = LongTable(data, colWidths=widths, repeatRows=1, splitByRow=1, hAlign="LEFT")
+        result.setStyle(TableStyle([
+            ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#22252b")),
+            ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+            ("GRID", (0,0), (-1,-1), 0.25, colors.HexColor("#c8cbd0")),
+            ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor("#f7f7f8")]),
+            ("VALIGN", (0,0), (-1,-1), "TOP"),
+            ("LEFTPADDING", (0,0), (-1,-1), 2), ("RIGHTPADDING", (0,0), (-1,-1), 2),
+            ("TOPPADDING", (0,0), (-1,-1), 3), ("BOTTOMPADDING", (0,0), (-1,-1), 3),
+        ]))
+        return result
+
+    if category == "Follow-up Aging Report":
+        enriched_records = [r if "Aging Group" in r else enrich_record(r, today=today) for r in records]
+        for group in AGING_GROUPS:
+            group_rows = [r for r in enriched_records if r.get("Aging Group") == group]
+            group_heading = Paragraph(f"<b>{group} · {len(group_rows)} customers</b>", styles["Heading3"])
+            story.append(KeepTogether([group_heading, make_report_table(group_rows), Spacer(1, 5)]))
+    else:
+        story.append(make_report_table(records))
+
+    if category == "Duplicate Records":
+        duplicate_groups = duplicate_records(all_records)
+        story.append(Spacer(1, 8))
+        story.append(Paragraph("<b>Duplicate Identifier Groups</b>", styles["Heading3"]))
+        duplicate_data = [[Paragraph(x, styles["RtoHeader"]) for x in ("Duplicate Field", "Matched Value", "Matching Bike Sales Numbers")]]
+        for group in duplicate_groups:
+            duplicate_data.append([
+                Paragraph(_clean(group["Field"]), styles["RtoCell"]),
+                Paragraph(_clean(group["Matched Value"]), styles["RtoCell"]),
+                Paragraph(", ".join(group["Bike Sales Numbers"]), styles["RtoCell"]),
+            ])
+        if len(duplicate_data) == 1:
+            duplicate_data.append([Paragraph("No duplicate identifiers", styles["RtoCell"]), Paragraph("", styles["RtoCell"]), Paragraph("", styles["RtoCell"])])
+        duplicate_table = LongTable(duplicate_data, colWidths=[55*mm, 65*mm, 125*mm], repeatRows=1)
+        duplicate_table.setStyle(TableStyle([
+            ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#22252b")),
+            ("GRID", (0,0), (-1,-1), 0.25, colors.HexColor("#c8cbd0")),
+            ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor("#f7f7f8")]),
+            ("VALIGN", (0,0), (-1,-1), "TOP"),
+        ]))
+        story.append(duplicate_table)
+
+    def draw_page(canvas, doc_obj):
+        canvas.saveState()
+        width, height = page_size
+        canvas.setFillColor(colors.HexColor("#e31837"))
+        canvas.rect(0, height-5*mm, width, 5*mm, fill=1, stroke=0)
+        canvas.setFont("Helvetica-Bold", 8)
+        canvas.setFillColor(colors.HexColor("#22252b"))
+        canvas.drawString(8*mm, height-13*mm, "SELVA MOTORS · RTO FOLLOW-UP")
+        canvas.setFont("Helvetica", 7)
+        canvas.drawRightString(width-8*mm, 8*mm, f"Page {doc_obj.page}")
+        canvas.restoreState()
+    doc.build(story, onFirstPage=draw_page, onLaterPages=draw_page)
+    return buffer.getvalue()
+
+
+def _render_customer_history(record: Mapping[str, Any]) -> None:
+    enriched = enrich_record(record)
+    st.markdown(f"### Customer RTO History · {_record_label(record)}")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Current RTO Stage", enriched["Current RTO Stage"])
+    c2.metric("Record Age", enriched["Record Age in Days"] if enriched["Record Age in Days"] == "Date Unavailable" else f"{enriched['Record Age in Days']} days")
+    c3.metric("Follow-up Priority", enriched["Follow-up Priority"])
+    left, right = st.columns(2)
+    for column in ("Bike Sales Number", "Customer Name", "Phone Number", "Chassis Number", "VAHAN Application Number"):
+        left.write(f"**{column}:** {enriched[column] or 'Pending'}")
+    for column in ("Registration Number", "HSRP Upload", "Application Status", "RC Download", "RTO Record Date"):
+        right.write(f"**{column}:** {enriched[column] or 'Pending'}")
+    st.write(f"**Next Pending Step:** {enriched['Next Pending Step']}")
+    st.write(f"**Completed Fields:** {enriched['Completed Fields']}")
+    st.write(f"**Pending Fields:** {enriched['Pending Fields']}")
+    stages = [
+        ("Initial Customer Details", all(_clean(record.get(f)) for f in ("Customer Name", "Phone Number", "Chassis Number"))),
+        ("VAHAN Application Number", bool(_clean(record.get("VAHAN Application Number")))),
+        ("Registration Number", bool(_clean(record.get("Registration Number")))),
+        ("HSRP Upload", _norm(record.get("HSRP Upload")) == "ok"),
+        ("Application Status", _clean(record.get("Application Status")) in {"Submitted", "Data Already Submitted"}),
+        ("RC Download", _norm(record.get("RC Download")) == "ok"),
+    ]
+    st.markdown("**RTO Workflow Timeline**")
+    st.write(" → ".join(("✅ " if done else "⏳ ") + label for label, done in stages))
+
+
+def render_record_editor(record: Mapping[str, Any], *, update_record: Callable[[str, Mapping[str, Any]], tuple[bool, str]], key_prefix: str) -> None:
+    """Partial updates preserve blank fields and the original RTO Record Date."""
+    record_id = _clean(record.get("Bike Sales Number"))
+    if not record_id:
+        st.error("RTO record ID is missing. Search the customer again.")
+        return
+    _render_customer_history(record)
+    pending = pending_fields(record)
+    st.info(f"Continue Next Pending Step: **{next_pending_step(record)}**")
+    if is_completed(record):
+        st.success("RTO Registration Completed · Registration Number saved · HSRP OK · RC Download OK")
+    else:
+        st.warning("Pending: " + (", ".join(pending) if pending else "—"))
+
+    existing_registration = _clean(record.get("Registration Number"))
+    registration_disabled = bool(existing_registration) and not _can_correct_registration()
+    with st.form(f"{key_prefix}_edit_{record_id}"):
+        c1, c2 = st.columns(2)
+        name = c1.text_input("Customer Name", value=_clean(record.get("Customer Name")), key=f"{key_prefix}_name_{record_id}")
+        phone = c2.text_input("Phone Number", value=_clean(record.get("Phone Number")), key=f"{key_prefix}_phone_{record_id}")
+        chassis = st.text_input("Chassis Number", value=_clean(record.get("Chassis Number")), key=f"{key_prefix}_chassis_{record_id}")
+        application_number = st.text_input("VAHAN Application Number", value=_clean(record.get("VAHAN Application Number")), key=f"{key_prefix}_appno_{record_id}")
+        registration_number = st.text_input(
+            "Registration Number", value=existing_registration, disabled=registration_disabled,
+            placeholder="Enter when received from VAHAN / RTO", key=f"{key_prefix}_regno_{record_id}",
+        )
+        s1, s2, s3 = st.columns(3)
+        hsrp_current = _clean(record.get("HSRP Upload"))
+        app_current = _clean(record.get("Application Status"))
+        rc_current = _clean(record.get("RC Download"))
+        hsrp_choice = s1.selectbox("HSRP Upload", HSRP_OPTIONS, index=(HSRP_OPTIONS.index(hsrp_current) if hsrp_current in HSRP_OPTIONS else None), placeholder="Select HSRP status", key=f"{key_prefix}_hsrp_{record_id}")
+        app_choice = s2.selectbox("Application Status", APPLICATION_OPTIONS, index=(APPLICATION_OPTIONS.index(app_current) if app_current in APPLICATION_OPTIONS else None), placeholder="Select application status", key=f"{key_prefix}_appstatus_{record_id}")
+        rc_choice = s3.selectbox("RC Download", RC_OPTIONS, index=(RC_OPTIONS.index(rc_current) if rc_current in RC_OPTIONS else None), placeholder="Select RC status", key=f"{key_prefix}_rc_{record_id}")
+        saved = st.form_submit_button("UPDATE SAME CUSTOMER RECORD", type="primary", use_container_width=True)
+    if saved:
+        changes: dict[str, str] = {}
+        for column, value in {
+            "Customer Name": name, "Phone Number": phone, "Chassis Number": chassis,
+            "VAHAN Application Number": application_number, "Registration Number": registration_number,
+        }.items():
+            clean_value = _clean(value)
+            if clean_value and clean_value != _clean(record.get(column)):
+                changes[column] = clean_value
+        for column, choice in (("HSRP Upload", hsrp_choice), ("Application Status", app_choice), ("RC Download", rc_choice)):
+            if choice is not None and choice != _clean(record.get(column)):
+                changes[column] = choice
+        if not changes:
+            st.info("No changes detected. Existing values and original RTO Record Date were kept.")
+        else:
+            ok, message = update_record(record_id, changes)
+            if ok:
+                st.session_state.pop("_rto_generated_report", None)
+                st.success(message)
+                st.rerun()
+            else:
+                st.error(f"Update failed: {message}")
+
+    if parse_record_date(record.get("RTO Record Date")) is None and _can_correct_date():
+        with st.expander("Admin – Correct missing original RTO Record Date"):
+            st.warning("Only enter a date when you can confirm it is the customer's original RTO record creation date. This is a manual correction, not a verified system date.")
+            corrected_date = st.date_input("Original RTO Record Date", value=None, key=f"{key_prefix}_record_date_{record_id}")
+            confirmed = st.checkbox("I confirm this is the original RTO record date", key=f"{key_prefix}_record_date_confirm_{record_id}")
+            if st.button("SAVE CONFIRMED ORIGINAL DATE", key=f"{key_prefix}_record_date_save_{record_id}", disabled=not confirmed or corrected_date is None):
+                ok, message = update_record(record_id, {"RTO Record Date": corrected_date.isoformat()})
+                if ok:
+                    st.session_state.pop("_rto_generated_report", None)
+                    st.success(message)
+                    st.rerun()
+                else:
+                    st.error(message)
+
+
+def _get_or_load_records(read_records: Callable[..., pd.DataFrame], *, force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    frame, snapshot = _get_snapshot(read_records, force=force)
+    return _records_from_frame(frame), snapshot
+
+
+def _dashboard(records: list[dict[str, Any]], snapshot: Mapping[str, Any], read_records: Callable[..., pd.DataFrame]) -> None:
+    st.subheader("Smart RTO Dashboard")
+    _snapshot_caption(snapshot)
+    metrics = _summary_metrics(records)
+    metric_order = [
+        "Total RTO Records", "Completed RTO Records", "Total Pending Customers", "Total Pending Tasks",
+        "Initial Details Pending", "VAHAN Application Number Pending", "Registration Number Pending",
+        "HSRP Pending", "Application Status Pending", "No Vehicle Data Follow-up", "RC Download Pending",
+        "Normal Priority Customers", "Medium Priority Customers", "High Priority Customers",
+        "Critical Priority Customers", "Date Unavailable Records",
+    ]
+    for start in range(0, len(metric_order), 4):
+        cols = st.columns(4)
+        for col, name in zip(cols, metric_order[start:start+4]):
+            col.metric(name, metrics.get(name, 0))
+    st.markdown("#### Follow-up Aging Summary")
+    aging_cols = st.columns(5)
+    for col, group in zip(aging_cols, AGING_GROUPS):
+        col.metric(group, metrics.get("Aging " + group, 0))
+
+    st.markdown("#### Priority Follow-up Customers")
+    pending = [enrich_record(r) for r in records if not is_completed(r)]
+    priority_rank = {"Critical": 0, "High": 1, "Medium": 2, "Normal": 3, "Date Unavailable": 4}
+    pending.sort(key=lambda r: (priority_rank.get(r["Follow-up Priority"], 5), -(r["Record Age in Days"] if isinstance(r["Record Age in Days"], int) else -1)))
+    if pending:
+        st.dataframe(pd.DataFrame([{k: r[k] for k in ("Bike Sales Number", "Customer Name", "Phone Number", "Chassis Number", "Current RTO Stage", "Next Pending Step", "Pending Fields", "Follow-up Priority", "RTO Record Date", "Record Age in Days")} for r in pending]), use_container_width=True, hide_index=True)
+        options = {r["Bike Sales Number"]: r for r in records}
+        for start in range(0, len(pending), 3):
+            cols = st.columns(3)
+            for col, item in zip(cols, pending[start:start+3]):
+                if col.button(f"Continue Next Pending Step · {item['Bike Sales Number']}", key=f"rto_next_{item['Bike Sales Number']}", use_container_width=True):
+                    st.session_state["_rto_dashboard_selected_id"] = item["Bike Sales Number"]
+        selected_id = st.session_state.get("_rto_dashboard_selected_id", "")
+        if selected_id in options:
+            with st.expander(f"Continue customer – {selected_id}", expanded=True):
+                render_record_editor(options[selected_id], update_record=st.session_state["_rto_update_callback"], key_prefix="rto_dashboard")
+    else:
+        st.success("All RTO customers are completed.")
+
+    st.markdown("#### Duplicate Records")
+    duplicates = duplicate_records(records)
+    if duplicates:
+        st.dataframe(pd.DataFrame([{
+            "Duplicate Field": g["Field"], "Matched Value": g["Matched Value"],
+            "Matching Bike Sales Numbers": ", ".join(g["Bike Sales Numbers"]),
+        } for g in duplicates]), use_container_width=True, hide_index=True)
+    else:
+        st.success("No duplicate identifiers detected in this snapshot.")
+
+    st.markdown("#### Snapshot Controls")
+    c1, c2 = st.columns(2)
+    if c1.button("Refresh Dashboard", key="rto_dashboard_refresh", type="primary"):
+        try:
+            new_records, new_snapshot = _get_or_load_records(read_records, force=True)
+            st.session_state["_rto_dashboard_last_records"] = new_records
+            st.session_state["_rto_dashboard_open"] = True
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Dashboard refresh failed: {type(exc).__name__}: {exc}")
+    if c2.button("Close Dashboard", key="rto_dashboard_close"):
+        st.session_state["_rto_dashboard_open"] = False
+        st.session_state.pop("_rto_dashboard_last_records", None)
+        st.rerun()
+
+
+def render_rto_page(*, ensure_worksheet: Callable[[], tuple[bool, str]], read_records: Callable[..., pd.DataFrame], create_record: Callable[[Mapping[str, Any]], tuple[bool, str]], update_record: Callable[[str, Mapping[str, Any]], tuple[bool, str]]) -> None:
+    st.session_state["_rto_update_callback"] = update_record
+    st.markdown(
+        "<div style='padding:18px 20px;border-radius:16px;background:linear-gradient(110deg,#17191f,#343840);border-left:6px solid #e31837;color:#fff;margin-bottom:14px;'>"
+        "<div style='font-size:23px;font-weight:900;'>SELVA MOTORS · RTO</div>"
+        "<div style='color:#e5e7eb;font-size:13px;'>Smart Registration Follow-up · Customer tracking through RC Download</div></div>",
+        unsafe_allow_html=True,
+    )
+    # Opening the page never touches the RTO worksheet. All reads below require
+    # an explicit Dashboard, Search, or Generate action.
+    st.subheader("New Customer – Initial Entry")
+    with st.form("rto_new_customer_form", clear_on_submit=True):
+        c1, c2, c3 = st.columns(3)
+        bike_no = c1.text_input("Bike Sales Number / Serial No", placeholder="SM001")
+        customer = c2.text_input("Customer Name")
+        phone = c3.text_input("Phone Number", placeholder="10-digit mobile number")
+        create = st.form_submit_button("SAVE INITIAL CUSTOMER", type="primary", use_container_width=True)
+    if create:
+        new_record = {
+            "Bike Sales Number": _clean(bike_no), "Customer Name": _clean(customer), "Phone Number": _clean(phone),
+            "Chassis Number": "", "VAHAN Application Number": "", "Registration Number": "",
+            "HSRP Upload": "", "Application Status": "", "RC Download": "",
+        }
+        missing = [field for field in ("Bike Sales Number", "Customer Name", "Phone Number") if not new_record[field]]
+        if missing:
+            st.error("Enter all initial fields: " + ", ".join(missing))
+        else:
+            ok, message = create_record(new_record)
+            if ok:
+                st.success(message)
+                st.session_state["_rto_selected_id"] = new_record["Bike Sales Number"]
+                st.session_state["_rto_snapshot_status_hint"] = "Needs Refresh"
+            else:
+                st.error(message)
+
+    st.divider()
+    dashboard_open = bool(st.session_state.get("_rto_dashboard_open", False))
+    if not dashboard_open:
+        if st.button("Open Smart RTO Dashboard", key="rto_dashboard_open", type="primary", use_container_width=True):
+            try:
+                records, snapshot = _get_or_load_records(read_records, force=True)
+                st.session_state["_rto_dashboard_last_records"] = records
+                st.session_state["_rto_dashboard_open"] = True
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Smart RTO Dashboard could not load: {type(exc).__name__}: {exc}")
+    else:
+        snapshot = st.session_state.get("_rto_snapshot") or {}
+        if snapshot.get("valid") and isinstance(snapshot.get("frame"), pd.DataFrame):
+            records = _records_from_frame(snapshot["frame"])
+        else:
+            records = st.session_state.get("_rto_dashboard_last_records", [])
+            st.warning("Snapshot status is Needs Refresh. Dashboard values are the last loaded snapshot; use Refresh Dashboard to verify current sheet data.")
+        _dashboard(records, snapshot, read_records)
+
+    st.divider()
+    st.subheader("Quick Search + Customer RTO History")
+    with st.form("rto_quick_search_form"):
+        query = st.text_input("Search Bike Sales Number / Customer Name / Phone / Chassis / VAHAN Application / Registration Number", key="rto_quick_search_query")
+        search_clicked = st.form_submit_button("SEARCH CUSTOMER", type="primary")
+    if search_clicked:
+        st.session_state.pop("rto_quick_search_selected_id", None)
+        if not _clean(query):
+            st.session_state["_rto_search_result_ids"] = []
+            st.warning("Enter a Bike Sales Number, customer name, phone, chassis, VAHAN number or Registration Number before searching.")
+        else:
+            try:
+                records, snapshot = _get_or_load_records(read_records, force=False)
+                matches = _find_matches(records, query)
+                st.session_state["_rto_search_result_ids"] = [r["Bike Sales Number"] for r in matches]
+                st.session_state["_rto_search_last_query"] = query
+                if not matches:
+                    st.info("No RTO customer matched. Search does not create a record.")
+            except Exception as exc:
+                st.error(f"RTO Search failed: {type(exc).__name__}: {exc}")
+                st.session_state["_rto_search_result_ids"] = []
+    ids = st.session_state.get("_rto_search_result_ids", [])
+    if ids:
+        snapshot = st.session_state.get("_rto_snapshot") or {}
+        if snapshot.get("valid") and isinstance(snapshot.get("frame"), pd.DataFrame):
+            records = _records_from_frame(snapshot["frame"])
+            by_id = {r["Bike Sales Number"]: r for r in records}
+            matches = [by_id[x] for x in ids if x in by_id]
+            if matches:
+                st.caption(f"Search results: {len(matches)} · exact identifier matches are ranked first")
+                labels = {r["Bike Sales Number"]: _record_label(r) for r in matches}
+                selected = st.selectbox("Select the correct customer", [r["Bike Sales Number"] for r in matches], format_func=lambda x: labels[x], key="rto_quick_search_selected_id")
+                render_record_editor(by_id[selected], update_record=update_record, key_prefix="rto_quick_search")
+        else:
+            st.warning("The RTO snapshot needs refresh. Click Search again to load current data.")
+
+
+def render_rto_reports(*, ensure_worksheet: Callable[[], tuple[bool, str]], read_records: Callable[..., pd.DataFrame], update_record: Callable[[str, Mapping[str, Any]], tuple[bool, str]]) -> None:
+    """Existing Reports-page RTO section. No RTO read until Generate Report."""
+    st.subheader("RTO Reports")
+    st.caption("Dashboard, filters, aging and PDF are calculated from one per-session A:J snapshot.")
+    st.session_state["_rto_update_callback"] = update_record
+    c1, c2 = st.columns([2, 3])
+    category = c1.selectbox("RTO Report Category", REPORT_CATEGORIES, key="rto_smart_report_category")
+    search = c2.text_input("Optional customer search", key="rto_smart_report_search")
+    generate = st.button("Generate Report", key="rto_smart_generate_report", type="primary")
+    if generate:
+        st.session_state.pop("_rto_report_selected_id", None)
+        try:
+            records, snapshot = _get_or_load_records(read_records, force=False)
+            selected = _select_report_records(records, category)
+            if _clean(search):
+                matched_ids = {r["Bike Sales Number"] for r in _find_matches(records, search)}
+                selected = [r for r in selected if r["Bike Sales Number"] in matched_ids]
+            st.session_state["_rto_generated_report"] = {
+                "category": category,
+                "search": search,
+                "records": selected,
+                "all_records": records,
+                "generated_at": ist_now().isoformat(),
+                "snapshot_fetched_at": snapshot.get("fetched_at", ""),
+            }
+        except Exception as exc:
+            st.error(f"RTO report generation failed: {type(exc).__name__}: {exc}")
+            st.session_state.pop("_rto_generated_report", None)
+    generated = st.session_state.get("_rto_generated_report")
+    if generated:
+        report_records = generated["records"]
+        all_records = generated["all_records"]
+        st.caption(f"Generated: {generated['generated_at']} · Snapshot: {generated.get('snapshot_fetched_at')}")
+        st.write(f"**{generated['category']}** · {len(report_records)} customers")
+        today = ist_now().date()
+        enriched = [enrich_record(r, today=today) for r in report_records]
+        if enriched:
+            if generated["category"] == "Follow-up Aging Report":
+                for group in AGING_GROUPS:
+                    group_rows = [row for row in enriched if row.get("Aging Group") == group]
+                    with st.expander(f"{group} · {len(group_rows)} customers", expanded=(group == "Date Unavailable")):
+                        if group_rows:
+                            st.dataframe(pd.DataFrame(group_rows), use_container_width=True, hide_index=True)
+                        else:
+                            st.caption("No customers in this aging group.")
+            else:
+                st.dataframe(pd.DataFrame(enriched), use_container_width=True, hide_index=True)
+            if generated["category"] == "Duplicate Records":
+                all_groups = duplicate_records(all_records)
+                st.markdown("**Duplicate identifier groups**")
+                st.dataframe(pd.DataFrame([{
+                    "Duplicate Field": group["Field"],
+                    "Matched Value": group["Matched Value"],
+                    "Bike Sales Numbers": ", ".join(group["Bike Sales Numbers"]),
+                } for group in all_groups]), use_container_width=True, hide_index=True)
+            for idx, record in enumerate(report_records):
+                if st.button(f"Open customer · {_record_label(record)}", key=f"rto_report_continue_{idx}_{record['Bike Sales Number']}"):
+                    st.session_state["_rto_report_selected_id"] = record["Bike Sales Number"]
+            selected_id = st.session_state.get("_rto_report_selected_id", "")
+            lookup = {r["Bike Sales Number"]: r for r in all_records}
+            if selected_id in lookup:
+                with st.expander(f"Continue RTO follow-up – {selected_id}", expanded=True):
+                    render_record_editor(lookup[selected_id], update_record=update_record, key_prefix="rto_report")
+        else:
+            st.info("No records match this report category.")
+        try:
+            generated_at = datetime.fromisoformat(generated["generated_at"]).astimezone(APP_TZ)
+            pdf_bytes = build_rto_pdf(report_records, generated["category"], all_records, generated_at=generated_at)
+            filename = re.sub(r"[^A-Za-z0-9_-]+", "_", generated["category"]).strip("_") or "RTO_Report"
+            st.download_button(
+                "Download PDF Report", data=pdf_bytes,
+                file_name=f"SELVA_MOTORS_RTO_{filename}_{generated_at.strftime('%Y%m%d_%H%M')}.pdf",
+                mime="application/pdf", key="rto_smart_report_pdf",
+            )
+        except Exception as exc:
+            st.error(f"RTO PDF generation failed: {type(exc).__name__}: {exc}")
+
