@@ -1,0 +1,143 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body style="margin:0;padding:0;overflow:hidden">
+<script>
+(function () {
+  let qrLocationRequestId = "";
+  let emptyQrCheckReported = false;
+  let lastQrFragmentRead = "";
+  function parentOrigin() {
+    try {
+      return document.referrer ? new URL(document.referrer).origin : window.location.origin;
+    } catch (_) {
+      return window.location.origin;
+    }
+  }
+
+  const expectedParentOrigin = parentOrigin();
+
+  function post(type, extra) {
+    const payload = Object.assign({isStreamlitMessage: true, type: type}, extra || {});
+    window.parent.postMessage(payload, expectedParentOrigin);
+  }
+
+  function setValue(value) {
+    post("streamlit:setComponentValue", {value: value});
+  }
+
+  function readParentQrFragment() {
+    try {
+      const parentUrl = new URL(window.parent.location.href);
+      const marker = "#attendance_qr=";
+      if (parentUrl.hash && parentUrl.hash.indexOf(marker) === 0) {
+        const token = decodeURIComponent(parentUrl.hash.substring(marker.length));
+        if (token && token !== lastQrFragmentRead) {
+          lastQrFragmentRead = token;
+          // Replace the current history entry so the QR bearer token is no
+          // longer visible in the address bar after it reaches server state.
+          window.parent.history.replaceState(
+            window.parent.history.state,
+            "",
+            parentUrl.pathname + parentUrl.search
+          );
+          setValue({ok: true, token: token});
+        }
+      } else {
+        lastQrFragmentRead = "";
+        // Reply once on initial app load so Streamlit can finish rendering
+        // its normal login page. Do not set the same value on every rerun.
+        if (!emptyQrCheckReported) {
+          emptyQrCheckReported = true;
+          setValue({ok: true, token: ""});
+        }
+      }
+    } catch (_) {
+      if (!emptyQrCheckReported) {
+        emptyQrCheckReported = true;
+        setValue({ok: false, error: "qr_fragment_unavailable"});
+      }
+    }
+  }
+
+  // A camera app may open the QR in the already-open browser tab by changing
+  // only the URL fragment. Listen for that case as well as normal app renders.
+  try { window.parent.addEventListener("hashchange", readParentQrFragment); } catch (_) {}
+
+  window.addEventListener("message", function (event) {
+    if (!event || event.source !== window.parent || event.origin !== expectedParentOrigin) return;
+    if (!event.data || event.data.type !== "streamlit:render") return;
+    const args = event.data.args || {};
+    const command = args.command;
+    const storageKey = String(args.storage_key || "");
+    // Only browser-device token operations need a localStorage key. QR URL
+    // fragment reading and one-shot geolocation deliberately do not use one.
+    if ((command === "read" || command === "store") && !storageKey) {
+      setValue({ok: false, error: "storage_key_missing"});
+      return;
+    }
+
+    try {
+      if (command === "read") {
+        const token = window.localStorage.getItem(storageKey) || "";
+        setValue({ok: true, token: token});
+      } else if (command === "read_qr_fragment") {
+        readParentQrFragment();
+      } else if (command === "geolocation") {
+        const requestId = String(args.request_id || "default");
+        if (qrLocationRequestId === requestId) return;
+        qrLocationRequestId = requestId;
+        if (!navigator.geolocation) {
+          setValue({ok: false, error_code: 2, error: "position_unavailable"});
+          return;
+        }
+        navigator.geolocation.getCurrentPosition(
+          function (position) {
+            const coords = position && position.coords ? position.coords : {};
+            setValue({
+              ok: true,
+              coords: {
+                latitude: coords.latitude,
+                longitude: coords.longitude,
+                accuracy: coords.accuracy
+              }
+            });
+          },
+          function (error) {
+            // Return only a standard error code; never expose browser internals.
+            setValue({
+              ok: false,
+              error_code: error && typeof error.code === "number" ? error.code : 2,
+              error: "geolocation_failed"
+            });
+          },
+          {
+            enableHighAccuracy: args.high_accuracy !== false,
+            maximumAge: Number(args.maximum_age_ms || 0),
+            timeout: Number(args.timeout_ms || 20000)
+          }
+        );
+      } else if (command === "store") {
+        const token = String(args.token || "");
+        if (token.length < 32) {
+          setValue({ok: false, error: "invalid_token"});
+          return;
+        }
+        window.localStorage.setItem(storageKey, token);
+        const stored = window.localStorage.getItem(storageKey) === token;
+        setValue({ok: stored, stored: stored});
+      } else {
+        setValue({ok: false, error: "unknown_command"});
+      }
+    } catch (error) {
+      // Never stringify or log the token or browser exception details.
+      setValue({ok: false, error: "browser_storage_unavailable"});
+    }
+  });
+
+  post("streamlit:componentReady", {apiVersion: 1});
+  post("streamlit:setFrameHeight", {height: 0});
+})();
+</script>
+</body>
+</html>
