@@ -1,0 +1,17 @@
+streamlit
+pandas
+gspread
+google-auth
+pillow
+qrcode
+reportlab
+pdfplumber
+PyPDF2
+pytesseract
+streamlit-js-eval
+openpyxl
+pdf2image
+google-cloud-firestore>=2.16,<3
+
+# Local offline number-plate detection + trained CRNN inference
+onnxruntime>=1.20,<2
