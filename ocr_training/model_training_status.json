@@ -1,0 +1,28 @@
+{
+  "status": "NOT_TRAINED",
+  "production_model_available": false,
+  "training_attempted": false,
+  "reason": "Training is blocked until all candidate labels are manually confirmed and the dataset contains at least 30 unique physical vehicles.",
+  "dataset_validation_report": "dataset_validation_report.json",
+  "current_dataset": {
+    "images": 10,
+    "valid_images": 10,
+    "manually_verified_labels": 0,
+    "unverified_candidate_labels": 10,
+    "unique_physical_vehicle_ids_as_currently_marked": 10,
+    "duplicate_image_hashes": 0,
+    "minimum_unique_physical_vehicles_for_training": 30
+  },
+  "evaluation": {
+    "exact_full_registration_match_accuracy": null,
+    "character_error_rate": null,
+    "character_level_metrics": null,
+    "held_out_vehicle_test_count": 0,
+    "status": "NOT_RUN - no model was trained"
+  },
+  "model_export": {
+    "weights_file": null,
+    "model_info_file": null,
+    "runtime_behavior": "Fail closed; Plate Received remains Pending until a trained, held-out-validated model is installed."
+  }
+}

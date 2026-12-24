@@ -1,0 +1,31 @@
+{
+  "labels_file": "data/labels.csv",
+  "total_rows": 10,
+  "valid_images": 10,
+  "verified_labels": 0,
+  "unverified_labels": 10,
+  "unique_physical_vehicles": 10,
+  "duplicate_image_hashes": [],
+  "invalid_images": [],
+  "missing_images": [],
+  "empty_labels": [],
+  "unverified_label_files": [
+    "plate_001.jpg",
+    "plate_002.jpg",
+    "plate_003.jpg",
+    "plate_004.jpg",
+    "plate_005.jpg",
+    "plate_006.jpg",
+    "plate_007.jpg",
+    "plate_008.jpg",
+    "plate_009.jpg",
+    "plate_010.jpg"
+  ],
+  "duplicate_vehicle_labels": [],
+  "min_unique_vehicles_for_training": 30,
+  "training_allowed": false,
+  "blocking_reasons": [
+    "10 labels are not manually verified",
+    "only 10 unique physical vehicles; at least 30 are required"
+  ]
+}
