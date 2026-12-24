@@ -1,0 +1,24 @@
+# SELVA MOTORS ERP core dependencies
+streamlit
+pandas
+gspread
+google-auth
+pillow
+qrcode
+reportlab
+pdfplumber
+PyPDF2
+pytesseract
+streamlit-js-eval
+openpyxl
+pdf2image
+google-cloud-firestore>=2.16,<3
+onnxruntime>=1.20,<2
+
+# Pre-trained Indian ANPR runtime (Awiros PP-OCRv5)
+# CPU inference; model weights are downloaded once on first OCR use and SHA-256 verified.
+paddlepaddle==3.2.1
+safetensors==0.7.0
+opencv-python-headless>=4.10,<5
+numpy>=1.26,<2.3
+PyYAML>=6,<7
