@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    :root { color-scheme: light; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; color: #17191f; }
+    .wrap { border: 1px solid #d7d9de; border-radius: 10px; padding: 12px; background: #fff; }
+    .field { margin-bottom: 10px; }
+    label { display: block; font-size: 13px; font-weight: 650; margin: 0 0 5px; }
+    input { box-sizing: border-box; width: 100%; border: 1px solid #aeb3bd; border-radius: 7px; padding: 11px 12px; font-size: 16px; letter-spacing: .8px; outline: none; }
+    input:focus { border-color: #e31837; box-shadow: 0 0 0 2px rgba(227,24,55,.12); }
+    button { border: 0; border-radius: 7px; background: #e31837; color: #fff; font-weight: 750; padding: 10px 16px; cursor: pointer; width: 100%; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .note { font-size: 11px; color: #666; margin-top: 7px; }
+    /* Selection/callout restrictions are scoped to this component only. */
+    .manual-entry, .manual-entry * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  </style>
+</head>
+<body>
+  <div id="root" class="wrap manual-entry"></div>
+  <script>
+  (function () {
+    const root = document.getElementById("root");
+    let lastSubmissionId = "";
+    let currentArgs = null;
+    let parentOrigin = "*";
+    try { parentOrigin = document.referrer ? new URL(document.referrer).origin : window.location.origin; } catch (_) {}
+
+    function post(type, extra) {
+      window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, extra || {}), parentOrigin);
+    }
+    function sendValue(value) { post("streamlit:setComponentValue", {value, dataType: "json"}); }
+    function stopClipboard(event) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+      return false;
+    }
+    function attachRestrictions(input) {
+      ["paste", "copy", "cut", "contextmenu", "drop", "dragenter", "dragover"].forEach(name => {
+        input.addEventListener(name, stopClipboard, true);
+      });
+      input.addEventListener("beforeinput", event => {
+        if (event.inputType === "insertFromPaste" || event.inputType === "insertFromDrop" ||
+            event.inputType === "deleteByCut") stopClipboard(event);
+      }, true);
+      input.addEventListener("keydown", event => {
+        const key = String(event.key || "").toLowerCase();
+        const modifier = event.ctrlKey || event.metaKey;
+        const clipboardShortcut = modifier && ["v", "c", "x"].includes(key);
+        const shiftInsert = event.shiftKey && key === "insert";
+        if (clipboardShortcut || shiftInsert) stopClipboard(event);
+      }, true);
+      input.setAttribute("autocomplete", "off");
+      input.setAttribute("autocorrect", "off");
+      input.setAttribute("autocapitalize", "characters");
+      input.setAttribute("spellcheck", "false");
+      input.setAttribute("draggable", "false");
+      input.setAttribute("inputmode", "text");
+    }
+
+    function render(args) {
+      currentArgs = args || {};
+      const mode = currentArgs.mode === "double" ? "double" : "single";
+      const labels = Array.isArray(currentArgs.labels) ? currentArgs.labels : [];
+      const submitLabel = String(currentArgs.submit_label || (mode === "double" ? "SUBMIT" : "VERIFY"));
+      root.innerHTML = "";
+      const inputCount = mode === "double" ? 2 : 1;
+      const inputs = [];
+      for (let i = 0; i < inputCount; i++) {
+        const field = document.createElement("div");
+        field.className = "field";
+        const label = document.createElement("label");
+        label.textContent = String(labels[i] || (mode === "double" ? (i === 0 ? "Enter Code" : "Re-enter Code") : "Enter Code"));
+        const input = document.createElement("input");
+        input.type = "password";
+        input.maxLength = 12;
+        input.autocomplete = "off";
+        input.placeholder = "AA0000000000";
+        input.setAttribute("aria-label", label.textContent);
+        attachRestrictions(input);
+        field.appendChild(label);
+        field.appendChild(input);
+        root.appendChild(field);
+        inputs.push(input);
+      }
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = submitLabel;
+      button.disabled = true;
+      root.appendChild(button);
+      const note = document.createElement("div");
+      note.className = "note";
+      note.textContent = "Manual typing only. Clipboard and drag-and-drop transfers are disabled in these code fields.";
+      root.appendChild(note);
+
+      const updateButton = () => {
+        button.disabled = !inputs.every(input => input.value.length > 0);
+      };
+      inputs.forEach(input => input.addEventListener("input", updateButton));
+      button.addEventListener("click", () => {
+        const values = inputs.map(input => input.value);
+        if (!values.every(value => value.length > 0)) return;
+        button.disabled = true;
+        inputs.forEach(input => { input.value = ""; });
+        updateButton();
+        const submissionId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        lastSubmissionId = submissionId;
+        sendValue({submitted: true, submission_id: submissionId, values});
+        /* Clear the transient widget value after Streamlit receives the submission. */
+        window.setTimeout(() => sendValue({submitted: false, submission_id: submissionId, values: []}), 700);
+      });
+    }
+
+    window.addEventListener("message", event => {
+      if (!event || event.source !== window.parent || (parentOrigin !== "*" && event.origin !== parentOrigin)) return;
+      if (!event.data || event.data.type !== "streamlit:render") return;
+      const args = event.data.args || {};
+      const signature = `${args.mode || "single"}|${(args.labels || []).join("|")}|${args.submit_label || ""}|${args.reset_token || ""}`;
+      if (!root.dataset.signature || root.dataset.signature !== signature) {
+        root.dataset.signature = signature;
+        render(args);
+      }
+    });
+    post("streamlit:componentReady", {apiVersion: 1});
+    post("streamlit:setFrameHeight", {height: 190});
+  })();
+  </script>
+</body>
+</html>
