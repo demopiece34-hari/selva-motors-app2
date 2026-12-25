@@ -1,0 +1,7 @@
+Current sample: IMG20261130115245.heic
+
+The supplied HEIC photo was decoded in the build workspace using libheif to a 2304 x 4096 RGB processing copy. The source HEIC file in data/images remains byte-for-byte unchanged.
+
+Confirmed Registration Number label: TN51BB2089. The user explicitly confirmed that the visually read main plate number is correct. The small security/serial text and vertical IND marking are not the vehicle Registration Number and are not dataset labels.
+
+The normalized Registration Number is also used as physical_vehicle_id so multiple photos of this same vehicle remain grouped together in dataset splits. This single confirmed vehicle is not sufficient for training; the project gate requires at least 30 distinct labelled physical vehicles.
