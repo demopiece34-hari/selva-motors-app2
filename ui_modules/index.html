@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { color-scheme: light; }
+    body { margin:0; font-family:Arial,sans-serif; background:transparent; color:#17191d; }
+    .panel { border:1px solid #d8dce3; border-radius:12px; padding:12px; background:#fff; }
+    .top { display:flex; gap:8px; flex-wrap:wrap; }
+    button { border:0; border-radius:8px; padding:11px 16px; background:#c8102e; color:#fff;
+             font-weight:800; cursor:pointer; min-height:44px; flex:1; }
+    button.secondary { background:#20242b; }
+    button:disabled { background:#8b9099; cursor:not-allowed; }
+    .status { font-size:12px; margin-top:9px; line-height:1.45; color:#4b5563; min-height:18px; }
+    .error { color:#b42318; font-weight:700; }
+    .success { color:#137333; font-weight:700; }
+    #reader { width:100%; max-width:620px; margin:9px auto 0; }
+    #reader video { border-radius:8px; max-height:360px; object-fit:cover; }
+    #reader__dashboard_section_csr button { background:#343a40; }
+  </style>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+</head>
+<body>
+  <div class="panel">
+    <div class="top">
+      <button id="start">SCAN QR</button>
+      <button id="stop" class="secondary" disabled>STOP CAMERA</button>
+    </div>
+    <div id="status" class="status">Press SCAN QR and allow camera access.</div>
+    <div id="reader"></div>
+  </div>
+<script>
+(() => {
+  const statusEl = document.getElementById("status");
+  const startBtn = document.getElementById("start");
+  const stopBtn = document.getElementById("stop");
+  let scanner = null;
+  let running = false;
+  let busy = false;
+
+  function send(rawText, error = "") {
+    const eventId = (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
+    window.parent.postMessage({
+      isStreamlitMessage:true,
+      type:"streamlit:setComponentValue",
+      value:{ scan_event_id:eventId, raw_text:rawText || "", source:"camera", error },
+      dataType:"json"
+    }, "*");
+  }
+  function frameMessage(type, extra = {}) {
+    window.parent.postMessage({isStreamlitMessage:true,type,...extra}, "*");
+  }
+  function setHeight() { frameMessage("streamlit:setFrameHeight", {height:480}); }
+  function showStatus(message, cls = "") {
+    statusEl.className = "status " + cls;
+    statusEl.textContent = message;
+  }
+  async function stopCamera() {
+    if (!scanner || !running) return;
+    try { await scanner.stop(); } catch (_) {}
+    running = false;
+    startBtn.disabled = false;
+    startBtn.textContent = "SCAN QR";
+    stopBtn.disabled = true;
+  }
+  async function startCamera() {
+    if (busy || running) return;
+    if (typeof Html5Qrcode === "undefined") {
+      showStatus("Camera QR library could not load. Check internet access and reload this page.", "error");
+      return;
+    }
+    busy = true;
+    startBtn.disabled = true;
+    try {
+      showStatus("Requesting camera permission…");
+      scanner = new Html5Qrcode("reader", {verbose:false});
+      const cameras = await Html5Qrcode.getCameras();
+      if (!cameras || !cameras.length) throw new Error("No camera was found on this device.");
+      const preferred = cameras.find(c => /back|rear|environment/i.test(c.label || "")) || cameras[cameras.length - 1];
+      await scanner.start(
+        preferred.id,
+        {fps:10, qrbox:{width:280,height:180}, aspectRatio:1.5},
+        async decodedText => {
+          await stopCamera();
+          busy = false;
+          showStatus("QR decoded. Validating Part Number and Price…", "success");
+          send(decodedText);
+        },
+        () => {}
+      );
+      running = true;
+      busy = false;
+      startBtn.disabled = true;
+      startBtn.textContent = "CAMERA ACTIVE";
+      stopBtn.disabled = false;
+      showStatus("Camera active. Hold the spare-parts QR inside the scan frame.");
+      setHeight();
+    } catch (err) {
+      running = false;
+      busy = false;
+      startBtn.disabled = false;
+      startBtn.textContent = "SCAN QR";
+      stopBtn.disabled = true;
+      const msg = (err && err.message) ? err.message : String(err || "Camera access failed.");
+      if (/permission|denied|notallowed|not allowed/i.test(msg)) {
+        showStatus("Camera permission denied. Allow camera access in browser settings, then try again.", "error");
+      } else {
+        showStatus("Unable to start camera: " + msg, "error");
+      }
+    }
+  }
+  startBtn.addEventListener("click", startCamera);
+  stopBtn.addEventListener("click", async () => {
+    await stopCamera();
+    busy = false;
+    showStatus("Camera stopped.");
+  });
+  window.addEventListener("load", () => {
+    frameMessage("streamlit:componentReady", {apiVersion:1});
+    setHeight();
+  });
+  window.addEventListener("message", event => {
+    if ((event.data || {}).type === "streamlit:render") setHeight();
+  });
+})();
+</script>
+</body>
+</html>
